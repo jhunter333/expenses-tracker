@@ -174,10 +174,11 @@ dialog{background:var(--surface)}
   :root[data-display="contrast"] body[data-view] .dashboard .balance-bar{background:#000;border-color:#000}
   :root[data-display="contrast"] body[data-view] nav button[aria-pressed=true]{background:#000}
 }
+.release-version{display:inline-block;margin-inline-start:.35rem;padding:0 .35rem;border:1px solid var(--line);border-radius:.35rem;font-size:.75rem;font-weight:650;white-space:nowrap}
 </style>
 </head>
 <body>
-<header class="hero"><div class="wrap"><div class="brand"><img src="./bill-icon-192.png" alt="" width="44" height="44"><div><h1>Expenses Tracker</h1><p>Guam · USD</p></div></div><button class="primary" id="add">+ Add bill</button></div></header>
+<header class="hero"><div class="wrap"><div class="brand"><img src="./bill-icon-192.png" alt="" width="44" height="44"><div><h1>Expenses Tracker</h1><p>Guam · USD <span class="release-version" aria-label="Version 1.1">v1.1</span></p></div></div><button class="primary" id="add">+ Add bill</button></div></header>
 <main class="wrap">
 <section class="dashboard" aria-label="Financial summary">
 <div class="tile balance-bar"><div><span>Cash on hand</span><strong id="balance"></strong></div><button id="adjust-balance">Adjust balance</button></div>
@@ -241,12 +242,12 @@ dialog{background:var(--surface)}
 <label>Description<input name="name" required maxlength="90" placeholder="e.g. Grocery shopping"></label>
 <label>Category<select name="category"><option>Groceries</option><option>Dining</option><option>Fuel and transport</option><option>Shopping</option><option>Family</option><option>Health</option><option>Entertainment</option><option>Travel</option><option>Credit card payment</option><option>Other</option></select></label>
 <div class="fields">
-<label>Amount paid (USD)<input name="amount" required type="number" min=".01" max="99999999" step=".01" inputmode="decimal"></label>
-<label>Date paid<input name="date" required type="date" min="1900-01-01"></label>
+<label><span id="expense-amount-label">Amount paid (USD)</span><input name="amount" required type="number" min=".01" max="99999999" step=".01" inputmode="decimal"></label>
+<label><span id="expense-date-label">Date paid</span><input name="date" required type="date" min="1900-01-01"></label>
 </div>
 <div id="expense-method-field"></div>
 <p id="expense-error" class="danger" role="alert" hidden></p>
-<div class="form-actions"><button class="primary">Save expense</button><button type="button" data-close>Cancel</button></div>
+<div class="form-actions"><button class="primary" id="save-expense">Save expense</button><button type="button" data-close>Cancel</button></div>
 </form></dialog>
 <dialog id="method-editor"><form id="method-form">
 <h2>Edit payment method</h2>
@@ -326,6 +327,9 @@ function validExpense(item) {
 function validBackup(value) {
   return value?.version===1 && Array.isArray(value.bills) && Array.isArray(value.payments) &&
     (value.income===undefined || validIncome(value.income)) &&
+    (value.plannedPurchases===undefined || (Array.isArray(value.plannedPurchases) &&
+      value.plannedPurchases.every(validExpense) &&
+      new Set(value.plannedPurchases.map(item=>item.id)).size===value.plannedPurchases.length)) &&
     (value.expenses===undefined || (Array.isArray(value.expenses) && value.expenses.every(validExpense) &&
       new Set(value.expenses.map(item=>item.id)).size===value.expenses.length)) &&
     (value.adjustments===undefined || (Array.isArray(value.adjustments) && value.adjustments.every(item=>
@@ -697,7 +701,8 @@ incomeForm.onsubmit=event=>{
   if(!message && saveIncome(item,'Paycheck saved.')) $('income-editor').close();
 };
 const expenseForm=$('expense-form');
-let editingExpense=null, expenseMonth=null;
+let editingExpense=null, expenseMonth=null, expenseMode='actual';
+const plannedPurchases=()=>state.plannedPurchases??[];
 const expenseEntries=()=>state.expenses??[];
 function expenseBreakdown(items) {
   const totals=new Map();
@@ -708,9 +713,13 @@ function expenseBreakdown(items) {
   }
   return list;
 }
+const expandedExpenses=new Set();
 function renderExpenses(content,month) {
   const header=node('div',undefined,'section-header');
-  header.append(node('h2','Expenses'),action('+ Add expense',()=>openExpense(),'primary'));
+  const addActions=node('div',undefined,'actions');
+  addActions.append(action('+ Add expense',()=>openExpense(),'primary'),
+    action('+ Plan purchase',()=>openExpense(null,'plan')));
+  header.append(node('h2','Expenses'),addActions);
   const picker=node('input');
   picker.type='month';
   picker.value=month;
@@ -720,45 +729,105 @@ function renderExpenses(content,month) {
   const items=expenseEntries().filter(item=>!item.archived && item.date.startsWith(month)).sort((a,b)=>b.date.localeCompare(a.date));
   const list=node('div',undefined,'rows income-list');
   content.append(header,filter,list);
+  const planned=plannedPurchases().filter(item=>item.date.startsWith(month)).sort((a,b)=>a.date.localeCompare(b.date));
+  if(planned.length) {
+    list.append(expenseDisclosure('planned:'+month,'Planned purchases',planned.length+(planned.length===1?' purchase':' purchases'),sum(planned),
+      node('p','Estimates for this month. Use Record purchase to save the actual amount and date.','hint')));
+  }
+  for(const item of planned) {
+    const details=node('div'), actions=node('div',undefined,'actions');
+    details.append(node('p',item.category+' · Estimated amount','hint'));
+    actions.append(action('Record purchase',()=>openExpense(item,'record'),'primary'),
+      action('Edit plan',()=>openExpense(item,'plan')),action('Remove plan',()=>{
+        if(confirm('Remove this planned purchase?')) save({...state,plannedPurchases:plannedPurchases().filter(entry=>entry.id!==item.id)},'Planned purchase removed.');
+      }));
+    details.append(actions);
+    list.append(expenseDisclosure('plan:'+item.id,item.name,'Planned · '+displayDate(item.date),item.amount,details));
+  }
   if(!items.length) list.append(panel(node('p','No active expenses for this month.')));
-  else list.append(panel(node('h3','Active expenses · '+money(sum(items))),expenseBreakdown(items)));
+  else list.append(expenseDisclosure('summary:'+month,'Active expenses',items.length+(items.length===1?' entry':' entries'),sum(items),expenseBreakdown(items)));
   for(const item of items) {
-    const card=node('article'), details=node('div'), actions=node('div',undefined,'actions');
-    details.append(node('h3',item.name),node('p',displayDate(item.date)+' · '+item.category),node('p',methodLabel(item)));
+    const details=node('div');
+    const actions=node('div',undefined,'actions');
+    details.append(node('p',item.category+' · '+methodLabel(item),'hint'));
     actions.append(action('Edit expense',()=>openExpense(item)),action('Archive',()=>setExpenseArchived(item,true)));
-    card.append(details,node('span',money(item.amount),'amount'),actions);
-    list.append(card);
+    details.append(actions);
+    list.append(expenseDisclosure('expense:'+item.id,item.name,displayDate(item.date),item.amount,details));
   }
 }
-function openExpense(item) {
+function expenseDisclosure(key,label,subtitle,amount,details) {
+  const card=node('details',undefined,'panel bill-card');
+  const summary=node('summary',undefined,'bill-summary');
+  const heading=node('span');
+  heading.append(node('strong',label),node('small',subtitle));
+  summary.append(heading,node('span',money(amount),'amount bill-amount'));
+  const body=node('div',undefined,'bill-card-body');
+  body.append(details);
+  card.append(summary,body);
+  card.open=expandedExpenses.has(key);
+  card.ontoggle=()=>{
+    if(!card.isConnected) return;
+    if(card.open) expandedExpenses.add(key);
+    else expandedExpenses.delete(key);
+  };
+  return card;
+}
+function openExpense(item,mode='actual') {
   editingExpense=item??null;
+  expenseMode=mode;
   expenseForm.reset();
-  field(expenseForm,'date').max=today();
-  field(expenseForm,'date').value=item?.date??today();
+  const planning=mode==='plan';
+  field(expenseForm,'date').max=planning?'9998-12-31':today();
+  field(expenseForm,'date').value=mode==='record'?today():(item?.date??(planning && expenseMonth && expenseMonth>today().slice(0,7)?expenseMonth+'-01':today()));
   if(item) {
     field(expenseForm,'name').value=item.name;
     field(expenseForm,'category').value=item.category;
     field(expenseForm,'amount').value=(item.amount/100).toFixed(2);
   }
-  showMethodField('expense-method-field',item?.method);
-  $('expense-title').textContent=item?'Edit expense':'Add expense';
+  const methodHost=$('expense-method-field');
+  methodHost.hidden=planning;
+  if(planning) methodHost.replaceChildren();
+  else showMethodField('expense-method-field',item?.method);
+  $('expense-title').textContent=planning?(item?'Edit planned purchase':'Plan a purchase'):mode==='record'?'Record purchase':item?'Edit expense':'Add expense';
+  $('expense-amount-label').textContent=planning?'Estimated amount (USD)':'Amount paid (USD)';
+  $('expense-date-label').textContent=planning?'Planned date':'Date paid';
+  $('save-expense').textContent=planning?'Save plan':mode==='record'?'Record purchase':'Save expense';
   $('expense-error').hidden=true;
   $('expense-editor').showModal();
 }
 expenseForm.onsubmit=event=>{
   event.preventDefault();
   const f=new FormData(expenseForm);
-  const item={...editingExpense,id:editingExpense?.id??crypto.randomUUID(),name:f.get('name').trim(),category:f.get('category'),amount:cents(f.get('amount')),date:f.get('date'),method:readMethod('expense-method-field')};
-  if(!validExpense(item) || item.date>today()) {
-    $('expense-error').textContent='Enter a description, a positive amount, and a date no later than today.';
+  const planning=expenseMode==='plan';
+  const recording=expenseMode==='record';
+  const item={...editingExpense,id:editingExpense?.id??crypto.randomUUID(),name:f.get('name').trim(),
+    category:f.get('category'),amount:cents(f.get('amount')),date:f.get('date'),
+    method:planning?undefined:readMethod('expense-method-field')};
+  if(!validExpense(item) || (!planning && item.date>today())) {
+    $('expense-error').textContent=planning?'Enter a description, a positive estimate, and a planned date.':
+      'Enter a description, a positive amount, and a date no later than today.';
     $('expense-error').hidden=false;
     return;
   }
-  const entries=expenseEntries();
-  const expenses=editingExpense?entries.map(entry=>entry.id===item.id?item:entry):[...entries,item];
+  let next;
+  if(planning) {
+    const purchases=plannedPurchases();
+    next={...state,plannedPurchases:editingExpense?purchases.map(entry=>entry.id===item.id?item:entry):[...purchases,item]};
+  } else if(recording) {
+    const purchases=plannedPurchases();
+    if(!purchases.some(entry=>entry.id===item.id)) {
+      $('expense-error').textContent='This planned purchase is no longer available.';
+      $('expense-error').hidden=false;
+      return;
+    }
+    next={...state,plannedPurchases:purchases.filter(entry=>entry.id!==item.id),expenses:[...expenseEntries(),{...item,id:crypto.randomUUID()}]};
+  } else {
+    const entries=expenseEntries();
+    next={...state,expenses:editingExpense?entries.map(entry=>entry.id===item.id?item:entry):[...entries,item]};
+  }
   const previousMonth=expenseMonth;
   expenseMonth=item.date.slice(0,7);
-  if(save({...state,expenses},'Expense saved. Cash on hand updated.')) $('expense-editor').close();
+  if(save(next,planning?'Planned purchase saved.':'Expense saved. Cash on hand updated.')) $('expense-editor').close();
   else expenseMonth=previousMonth;
 };
 function setExpenseArchived(expense,archived) {
@@ -1132,7 +1201,7 @@ function refreshDay() {
     field(payForm,'date').max=now;
     showPaymentBalance();
   }
-  if($('expense-editor').open) field(expenseForm,'date').max=now;
+  if($('expense-editor').open && expenseMode!=='plan') field(expenseForm,'date').max=now;
 }
 document.addEventListener('visibilitychange',refreshDay);
 setInterval(refreshDay,30000);
